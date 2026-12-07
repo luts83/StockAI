@@ -210,6 +210,57 @@ def fetch_macro_news(max_per_source: int = 5) -> List[Dict]:
     return unique
 
 
+def fetch_mover_headlines(ticker: str, name: str, *, limit: int = 2) -> list[str]:
+    """특징주 1종목의 최근 헤드라인. 매크로 RSS에 없는 개별 촉매용."""
+    import email.utils
+    from datetime import datetime, timezone, timedelta
+    from urllib.parse import quote
+
+    label = (name or ticker).strip()
+    is_kr = ticker.upper().endswith(".KS") or ticker.upper().endswith(".KQ")
+    if is_kr:
+        q = quote(f"{label} 주가 when:1d")
+        url = (
+            "https://news.google.com/rss/search?"
+            f"q={q}&hl=ko&gl=KR&ceid=KR:ko"
+        )
+    else:
+        q = quote(f"{label} OR {ticker} stock when:1d")
+        url = (
+            "https://news.google.com/rss/search?"
+            f"q={q}&hl=en-US&gl=US&ceid=US:en"
+        )
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=40)
+    try:
+        feed = feedparser.parse(url)
+    except Exception as e:
+        print(f"[mover_news] {ticker} RSS 오류: {e}")
+        return []
+
+    lines: list[str] = []
+    for entry in feed.entries:
+        if len(lines) >= limit:
+            break
+        published_str = entry.get("published", "")
+        if published_str:
+            try:
+                parsed = email.utils.parsedate(published_str)
+                if parsed:
+                    pub_dt = datetime(*parsed[:6], tzinfo=timezone.utc)
+                    if pub_dt < cutoff:
+                        continue
+            except Exception:
+                pass
+        title = re.sub(r"\s+", " ", (entry.get("title") or "")).strip()
+        if not title:
+            continue
+        summary = re.sub(r"<[^>]+>", "", entry.get("summary", "") or "")
+        summary = re.sub(r"\s+", " ", summary).strip()[:160]
+        lines.append(f"{title} — {summary}" if summary else title)
+    return lines
+
+
 def format_macro_news_for_brief(news_items: List[Dict]) -> str:
     """
     시황 프롬프트용 뉴스 텍스트 포맷

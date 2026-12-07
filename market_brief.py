@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import pytz
 from claude_models import SONNET_REQUEST
-from news import fetch_macro_news, format_macro_news_for_brief
+from news import fetch_macro_news, fetch_mover_headlines, format_macro_news_for_brief
 
 
 def _is_finite(x) -> bool:
@@ -306,6 +306,11 @@ FUTURES_REGION_LABEL = {
 }
 FUTURES_FLAT_TOL_PCT = 0.05
 
+# 등락이 이 값 이상이면 종목 헤드라인을 붙인다. 미만은 큰 움직임이 모자랄 때만 채운다.
+MOVER_NEWS_MIN_ABS = 3.0
+MOVER_NEWS_MAX = 8
+MOVER_NEWS_PER = 3
+
 # 특징주 스캔 유니버스 (유동성·섹터 대표 — 제공 목록 밖 종목 언급 금지)
 US_MOVER_CANDIDATES: dict[str, str] = {
     "AAPL": "Apple", "MSFT": "Microsoft", "NVDA": "NVIDIA", "AMD": "AMD",
@@ -562,7 +567,10 @@ NEWS_RULE = """
 [뉴스·촉매 활용]
 - [오늘의 촉매 뉴스]의 **제목+요약**은 근거로 사용 가능 (제목만 있을 때 추측 금지)
 - 촉매를 ###1 흐름 섹션 **첫 문단**에 반드시 연결: 무슨 뉴스/정책 → 어떤 자산·섹터·종목 → 지수
-- 특징주 급등락은 [특징주] 목록 + 가능하면 연결 촉매 뉴스로 설명
+- 특징주 급등락은 그 종목의 '촉매 헤드라인'을 우선 사용. 매크로 뉴스에 없다고 빼지 말 것
+- 촉매 헤드라인이 있는 종목에 "데이터상 원인 불명확" 금지. 헤드라인의 사건으로 이유를 쓸 것
+- 등락률은 [특징주] 시세만 사용. 헤드라인 안의 다른 %는 본문에 옮기지 말 것
+- 촉매 헤드라인이 '없음'이거나 등락과 무관한 종목만 "데이터상 원인 불명확"
 - 뉴스 인용: "📰 [제목] → [연결 지표/종목]" 별도 줄
 - 제공 뉴스·특징주와 무관한 종목·이슈 창작 금지
 """
@@ -1255,14 +1263,18 @@ def build_featured_context(
         lines.append("\n[미국 특징주 — 당일 등락 상위]")
         for t, d in us_g:
             lines.append(f"  · 급등 {_format_quote_line(t, d)}")
+            lines.extend(_mover_headline_lines(d))
         for t, d in us_l:
             lines.append(f"  · 급락 {_format_quote_line(t, d)}")
+            lines.extend(_mover_headline_lines(d))
     if kr_g or kr_l:
         lines.append("\n[한국 특징주 — 당일 등락 상위]")
         for t, d in kr_g:
             lines.append(f"  · 급등 {_format_quote_line(t, d)}")
+            lines.extend(_mover_headline_lines(d))
         for t, d in kr_l:
             lines.append(f"  · 급락 {_format_quote_line(t, d)}")
+            lines.extend(_mover_headline_lines(d))
 
     crypto = market_data.get("크립토") or {}
     if crypto:
@@ -1325,10 +1337,61 @@ def build_featured_context(
 
     lines.append(
         "작성 규칙: ###1 흐름·###3 특징주에 위 목록을 반드시 활용. "
-        "급등·급락 종목은 촉매 뉴스와 연결해 1줄씩 설명. "
+        "급등·급락 이유는 해당 종목 '촉매 헤드라인'을 우선 연결. "
+        "헤드라인이 있는 종목은 데이터상 원인 불명확으로 두지 말 것. "
         "제공되지 않은 개별주 이름 창작 금지."
     )
     return "\n".join(lines)
+
+
+def _mover_headline_lines(d: dict) -> list[str]:
+    if "headlines" not in d:
+        return []
+    heads = [h for h in (d.get("headlines") or []) if h]
+    if not heads:
+        return ["      촉매 헤드라인: 없음 — 이 종목만 데이터상 원인 불명확"]
+    return [f"      촉매 헤드라인: {h}" for h in heads]
+
+
+def select_mover_news_targets(movers: dict) -> list[tuple[str, dict]]:
+    """등락이 큰 특징주만 종목 뉴스를 조회한다."""
+    pool: list[tuple[float, str, dict]] = []
+    seen: set[str] = set()
+    for key in ("us_losers", "us_gainers", "kr_losers", "kr_gainers"):
+        for ticker, row in movers.get(key) or []:
+            if ticker in seen or not _is_finite(row.get("change_pct")):
+                continue
+            seen.add(ticker)
+            pool.append((abs(float(row["change_pct"])), ticker, row))
+    pool.sort(key=lambda x: x[0], reverse=True)
+    large = [item for item in pool if item[0] >= MOVER_NEWS_MIN_ABS]
+    small = [item for item in pool if item[0] < MOVER_NEWS_MIN_ABS]
+    chosen = (large + small)[:MOVER_NEWS_MAX]
+    return [(ticker, row) for _, ticker, row in chosen]
+
+
+def enrich_movers_with_news(movers: dict) -> dict:
+    """큰 등락 종목에 최근 헤드라인을 붙인다. 시세 dict를 그대로 갱신."""
+    targets = select_mover_news_targets(movers)
+    if not targets:
+        return movers
+
+    def _one(item: tuple[str, dict]) -> tuple[str, int]:
+        ticker, row = item
+        headlines = fetch_mover_headlines(
+            ticker, row.get("name") or ticker, limit=MOVER_NEWS_PER
+        )
+        row["headlines"] = headlines
+        return ticker, len(headlines)
+
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        results = list(pool.map(_one, targets))
+    hit = sum(1 for _, n in results if n)
+    print(
+        f"[market_brief] 특징주 촉매 {len(targets)}종 조회, 헤드라인 있는 종목 {hit}",
+        flush=True,
+    )
+    return movers
 
 
 async def fetch_movers_async(
@@ -2198,6 +2261,7 @@ async def generate_market_brief(
 
     flat = _flatten_market_data(market_data)
     movers = await collect_movers(now_et, now_kst, prefetched=flat)
+    movers = await asyncio.to_thread(enrich_movers_with_news, movers)
     news_text = format_macro_news_for_brief(macro_news)
     print(
         f"[market_brief] 데이터 수집 완료 ({brief_type}, "
