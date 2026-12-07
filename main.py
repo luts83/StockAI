@@ -56,6 +56,7 @@ from signal_engine import (
     resolve_display_signal,
     ENGINE_VERSION as SIGNAL_ENGINE_VERSION,
 )
+from job_memory import release_job_memory
 from market_brief import (
     generate_market_brief,
     resolve_manual_brief_as_of,
@@ -1608,6 +1609,7 @@ async def _run_brief_generate_job(
         return
     job.status = "running"
     t0 = asyncio.get_event_loop().time()
+    brief = None
     try:
         brief = await generate_market_brief(
             brief_type, as_of=as_of, rescore_accuracy=rescore
@@ -1637,6 +1639,8 @@ async def _run_brief_generate_job(
         elapsed = asyncio.get_event_loop().time() - t0
         print(f"[market_brief] 수동 생성 오류 ({elapsed:.0f}s): {e}")
     finally:
+        brief = None
+        release_job_memory()
         await asyncio.sleep(3600)
         _brief_jobs.pop(job_id, None)
 
@@ -1694,13 +1698,16 @@ async def delete_brief(
 async def _run_brief(brief_type: str, _retries: int = 1):
     # 주말/휴장 판정은 generate_market_brief 내부에서 데이터 기반으로 처리 후
     # RuntimeError로 던지므로, 여기서는 스킵과 오류만 구분해서 로깅한다.
+    brief = None
     try:
-        brief  = await generate_market_brief(brief_type)
+        brief = await generate_market_brief(brief_type)
         doc_id = save_market_brief(brief)
         print(f"[scheduler] {brief_type} 시황 생성 완료: {doc_id} (SIGNAL:{brief['signal']})")
     except RuntimeError as e:
         # 휴장/주말/데이터 부족은 정상 스킵 — 에러 아님
         print(f"[scheduler] {brief_type} 스킵: {e}")
+        brief = None
+        release_job_memory()
         # 마감 봉 미확정이면 10분 후 1회 재시도 (Yahoo 지연 대비)
         if _retries > 0 and "마감 데이터 미확정" in str(e):
             print(f"[scheduler] {brief_type} 10분 후 재시도")
@@ -1708,6 +1715,9 @@ async def _run_brief(brief_type: str, _retries: int = 1):
             await _run_brief(brief_type, _retries=_retries - 1)
     except Exception as e:
         print(f"[scheduler] {brief_type} 오류: {e}")
+    finally:
+        brief = None
+        release_job_memory()
 
 
 async def _repair_bad_us_close_0807():
@@ -1850,7 +1860,14 @@ async def get_performance_tracker(
 
 # ── Phase 1 Baseline: 고정 horizon 사후성과 ────────────────
 def _run_baseline_backfill(limit: int = 5000, save_report: bool = True) -> dict:
-    """analyses → signal_outcomes 재계산 + 성적표."""
+    """analyses → signal_outcomes 재계산 + 성적표. 반환 뒤 주가 캐시를 놓는다."""
+    try:
+        return _run_baseline_backfill_body(limit, save_report)
+    finally:
+        release_job_memory()
+
+
+def _run_baseline_backfill_body(limit: int = 5000, save_report: bool = True) -> dict:
     docs = list_analyses_for_backfill(limit=limit)
     outcomes = []
     for doc in docs:
@@ -1978,21 +1995,28 @@ async def post_features_backfill(
         raise HTTPException(status_code=403, detail="관리자만 실행 가능")
 
     def _job():
-        from signal_features import features_from_analysis_doc, clear_feature_cache
-        clear_feature_cache()
-        docs = list_analyses_for_backfill(limit=limit)
-        ok, err = 0, 0
-        for doc in docs:
-            try:
-                feat = features_from_analysis_doc(doc)
-                upsert_signal_features(feat)
-                ok += 1
-            except Exception as e:
-                err += 1
-                print(f"[features] backfill fail {doc.get('ticker')}: {e}")
-        return {"n_docs": len(docs), "ok": ok, "errors": err, "features_version": FEATURES_VERSION}
+        try:
+            return _features_backfill_body(limit)
+        finally:
+            release_job_memory()
 
     return await asyncio.to_thread(_job)
+
+
+def _features_backfill_body(limit: int) -> dict:
+    from signal_features import features_from_analysis_doc, clear_feature_cache
+    clear_feature_cache()
+    docs = list_analyses_for_backfill(limit=limit)
+    ok, err = 0, 0
+    for doc in docs:
+        try:
+            feat = features_from_analysis_doc(doc)
+            upsert_signal_features(feat)
+            ok += 1
+        except Exception as e:
+            err += 1
+            print(f"[features] backfill fail {doc.get('ticker')}: {e}")
+    return {"n_docs": len(docs), "ok": ok, "errors": err, "features_version": FEATURES_VERSION}
 
 
 @app.get("/engine/config")
@@ -2048,38 +2072,52 @@ async def post_engine_retrain(
         raise HTTPException(status_code=403, detail="관리자만 실행 가능")
 
     def _job():
-        from signal_calibration import train_engine
-        from pathlib import Path
-        features = list_signal_features(features_version=FEATURES_VERSION, limit=5000)
-        outcomes = list_signal_outcomes(limit=5000)
-        if len(features) < 20 or len(outcomes) < 20:
-            return {"ok": False, "error": "features/outcomes 부족", "n_feat": len(features), "n_out": len(outcomes)}
-        path = Path(__file__).resolve().parent / "data" / "engine_config.json"
-        cfg = train_engine(features, outcomes, path)
-        run_id = None
         try:
-            run_id = save_engine_training_run(cfg, source="api_retrain")
-        except Exception as e:
-            print(f"[engine] training history save failed: {e}")
-        import signal_engine as se
-        se._CONFIG_CACHE = None
-        se._CONFIG_MTIME = None
-        return {
-            "ok": True,
-            "engine_version": cfg.get("engine_version"),
-            "thresholds": cfg.get("thresholds"),
-            "deploy_flags": cfg.get("deploy_flags"),
-            "oos": (cfg.get("walk_forward") or {}).get("oos"),
-            "in_sample": cfg.get("in_sample"),
-            "run_id": run_id,
-            "path": str(path),
-        }
+            return _engine_retrain_body()
+        finally:
+            release_job_memory()
 
     return await asyncio.to_thread(_job)
 
 
+def _engine_retrain_body() -> dict:
+    from signal_calibration import train_engine
+    from pathlib import Path
+    features = list_signal_features(features_version=FEATURES_VERSION, limit=5000)
+    outcomes = list_signal_outcomes(limit=5000)
+    if len(features) < 20 or len(outcomes) < 20:
+        return {"ok": False, "error": "features/outcomes 부족", "n_feat": len(features), "n_out": len(outcomes)}
+    path = Path(__file__).resolve().parent / "data" / "engine_config.json"
+    cfg = train_engine(features, outcomes, path)
+    run_id = None
+    try:
+        run_id = save_engine_training_run(cfg, source="api_retrain")
+    except Exception as e:
+        print(f"[engine] training history save failed: {e}")
+    import signal_engine as se
+    se._CONFIG_CACHE = None
+    se._CONFIG_MTIME = None
+    return {
+        "ok": True,
+        "engine_version": cfg.get("engine_version"),
+        "thresholds": cfg.get("thresholds"),
+        "deploy_flags": cfg.get("deploy_flags"),
+        "oos": (cfg.get("walk_forward") or {}).get("oos"),
+        "in_sample": cfg.get("in_sample"),
+        "run_id": run_id,
+        "path": str(path),
+    }
+
+
 def _run_daily_engine_learn() -> dict:
     """성과 백필 → feature 보강 → Walk-forward 재학습 (BUY 품질 최우선)."""
+    try:
+        return _run_daily_engine_learn_body()
+    finally:
+        release_job_memory()
+
+
+def _run_daily_engine_learn_body() -> dict:
     from pathlib import Path
     from signal_calibration import train_engine
     from signal_features import features_from_analysis_doc, clear_feature_cache
@@ -2272,6 +2310,8 @@ async def start_scheduler():
                 print(f"[scheduler] suspect earnings reconciled: {n} tickers")
         except Exception as e:
             print(f"[scheduler] suspect earnings reconcile failed: {e}")
+        finally:
+            release_job_memory()
 
     scheduler.add_job(
         _suspect_earnings_reconcile_job,

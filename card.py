@@ -234,33 +234,40 @@ def _screenshot_html(browser, html: str, dynamic: bool) -> bytes:
 def _render_card_pngs_sync(cards_html: list) -> list:
     """HTML → PNG (sync). uvicorn 이벤트 루프 밖에서 Playwright 실행."""
     from playwright.sync_api import sync_playwright
+    from job_memory import release_heap
 
+    browser = None
     last_err = None
-    for attempt in range(3):
-        try:
-            with sync_playwright() as pw:
-                browser = _launch_browser_sync(pw)
-                results = []
-                try:
-                    for filename, html, dynamic in cards_html:
-                        print(f"[Playwright] 렌더링 {filename}...", flush=True)
-                        shot = _screenshot_html(browser, html, dynamic)
-                        results.append((filename, shot))
-                        print(
-                            f"[Playwright] 완료 {filename} ({len(shot)} bytes)",
-                            flush=True,
-                        )
-                finally:
-                    browser.close()
-                return results
-        except Exception as e:
-            last_err = e
-            print(
-                f"[Playwright] 카드 렌더 시도 {attempt + 1}/3 실패: {e}",
-                flush=True,
-            )
-            time.sleep(1.0 + attempt)
-    raise RuntimeError(f"카드 PNG 생성 실패: {last_err}") from last_err
+    try:
+        for attempt in range(3):
+            try:
+                with sync_playwright() as pw:
+                    browser = _launch_browser_sync(pw)
+                    results = []
+                    try:
+                        for filename, html, dynamic in cards_html:
+                            print(f"[Playwright] 렌더링 {filename}...", flush=True)
+                            shot = _screenshot_html(browser, html, dynamic)
+                            results.append((filename, shot))
+                            print(
+                                f"[Playwright] 완료 {filename} ({len(shot)} bytes)",
+                                flush=True,
+                            )
+                    finally:
+                        browser.close()
+                    browser = None
+                    return results
+            except Exception as e:
+                last_err = e
+                print(
+                    f"[Playwright] 카드 렌더 시도 {attempt + 1}/3 실패: {e}",
+                    flush=True,
+                )
+                time.sleep(1.0 + attempt)
+        raise RuntimeError(f"카드 PNG 생성 실패: {last_err}") from last_err
+    finally:
+        browser = None
+        release_heap()
 
 
 async def _launch_browser(p):
