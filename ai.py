@@ -3,6 +3,7 @@ import pandas as pd
 from typing import List, Dict
 from analyzer import get_summary_stats
 from analysis_validator import validate_analysis_text
+from claude_models import SONNET_REQUEST, message_text
 
 
 def _get_client():
@@ -596,7 +597,7 @@ async def analyze_with_claude(chart_b64: str, df: pd.DataFrame, ticker: str,
 
     try:
         message = _get_client().messages.create(
-            model="claude-sonnet-4-5-20250929",
+            **SONNET_REQUEST,
             max_tokens=6000,
             system=SYSTEM_PROMPT,
             messages=[
@@ -619,7 +620,7 @@ async def analyze_with_claude(chart_b64: str, df: pd.DataFrame, ticker: str,
                 }
             ],
         )
-        text = message.content[0].text
+        text = message_text(message)
         # Negative validator: one retry if momentum-only sell narrative
         check = validate_analysis_text(text, signal_engine)
         if not check["ok"]:
@@ -632,7 +633,7 @@ async def analyze_with_claude(chart_b64: str, df: pd.DataFrame, ticker: str,
             )
             try:
                 retry = _get_client().messages.create(
-                    model="claude-sonnet-4-5-20250929",
+                    **SONNET_REQUEST,
                     max_tokens=6000,
                     system=SYSTEM_PROMPT,
                     messages=[
@@ -652,7 +653,7 @@ async def analyze_with_claude(chart_b64: str, df: pd.DataFrame, ticker: str,
                         }
                     ],
                 )
-                text = retry.content[0].text
+                text = message_text(retry)
             except Exception:
                 pass
         return text

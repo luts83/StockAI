@@ -11,6 +11,7 @@ from typing import Any
 import feedparser
 import yfinance as yf
 
+from claude_models import HAIKU_REQUEST, message_text
 from database import (
     count_earnings_history,
     delete_earnings_record,
@@ -1253,11 +1254,11 @@ def generate_earnings_call_summary(
 """
     try:
         msg = claude_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            **HAIKU_REQUEST,
             max_tokens=800,
             messages=[{"role": "user", "content": prompt}],
         )
-        text = msg.content[0].text.strip()
+        text = message_text(msg).strip()
         match = re.search(r"\{[\s\S]*\}", text)
         if not match:
             return _template_call_from_facts(ticker, earnings_date, facts, price_move)

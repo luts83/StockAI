@@ -8,6 +8,8 @@ import time
 from dotenv import load_dotenv
 from typing import List, Dict
 
+from claude_models import HAIKU_REQUEST, message_text
+
 load_dotenv(override=True)
 
 
@@ -287,13 +289,13 @@ def translate_titles(items: List[Dict], max_translate: int = 12) -> List[Dict]:
         client = _get_client()
         msg = _claude_with_retry(
             client,
-            model="claude-haiku-4-5-20251001",
+            **HAIKU_REQUEST,
             max_tokens=min(600, 40 * len(subset) + 80),
             messages=[{"role": "user", "content": prompt}]
         )
         if msg is None:
             return items  # 재시도 모두 실패 → 원문 그대로
-        raw = msg.content[0].text.strip()
+        raw = message_text(msg).strip()
         translated = []
         for line in raw.splitlines():
             m = re.match(r"^\d+\.\s*(.+)$", line.strip())

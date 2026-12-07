@@ -7,6 +7,7 @@ import yfinance as yf
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import pytz
+from claude_models import SONNET_REQUEST
 from news import fetch_macro_news, format_macro_news_for_brief
 
 
@@ -774,7 +775,6 @@ def _outlook_block(*, title: str, condition_examples: str) -> str:
 WEEKDAY_KR = ["월", "화", "수", "목", "금", "토", "일"]
 BRIEF_MAX_TOKENS = 4096
 BRIEF_MACRO_NEWS_PER_SOURCE = 3   # RSS 소스당 (기본 fetch_macro_news 5 대비 input·Haiku 절감)
-BRIEF_CLAUDE_MODEL = "claude-sonnet-4-5-20250929"
 _YF_POOL_WORKERS = 12
 
 
@@ -786,7 +786,7 @@ def _call_brief_claude(prompt: str, brief_type: str) -> str:
         try:
             parts: list[str] = []
             with client.messages.stream(
-                model=BRIEF_CLAUDE_MODEL,
+                **SONNET_REQUEST,
                 max_tokens=BRIEF_MAX_TOKENS,
                 messages=[{"role": "user", "content": prompt}],
             ) as stream:

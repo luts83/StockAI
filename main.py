@@ -26,6 +26,7 @@ from earnings import get_earnings_for_report, get_earnings_display_bundle
 from chart import generate_chart
 from news import fetch_news
 from ai import analyze_with_claude
+from claude_models import HAIKU_REQUEST, SONNET_REQUEST, message_text
 from database import (
     save_analysis, get_analysis, get_history,
     get_all_history, get_history_count, append_chat, delete_analysis,
@@ -893,7 +894,7 @@ async def _stream_claude_text(system: str, messages: list, *, max_tokens: int = 
     def _producer():
         try:
             with claude.messages.stream(
-                model="claude-sonnet-4-5-20250929",
+                **SONNET_REQUEST,
                 max_tokens=max_tokens,
                 system=system,
                 messages=messages,
@@ -1189,7 +1190,7 @@ async def compare_analyses(
 
     def generate():
         with claude.messages.stream(
-            model="claude-sonnet-4-5-20250929",
+            **SONNET_REQUEST,
             max_tokens=COMPARE_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         ) as stream:
@@ -1211,7 +1212,7 @@ async def news_summary_stream(req: NewsSummaryRequest):
 
     def generate():
         with claude.messages.stream(
-            model="claude-haiku-4-5-20251001",
+            **HAIKU_REQUEST,
             max_tokens=600,
             messages=[{"role": "user", "content": prompt}]
         ) as stream:
@@ -1248,11 +1249,11 @@ JSON만 반환, 코드블록이나 설명 없이. 없는 데이터는 null로.
 """
     try:
         msg = claude_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            **HAIKU_REQUEST,
             max_tokens=1500,
             messages=[{"role": "user", "content": prompt}]
         )
-        text = msg.content[0].text.strip()
+        text = message_text(msg).strip()
         match = _re.search(r'\{[\s\S]*\}', text)
         if match:
             return _json.loads(match.group())
