@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request, Cookie, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse
+from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse, Response
 from pydantic import BaseModel
 from typing import Optional
 import anthropic
@@ -505,7 +505,8 @@ async def analyze(
 
 
 async def _run_analysis_job(job_id: str, ticker: str,
-                             req: AnalyzeRequest, user_id: str):
+                             req: AnalyzeRequest, user_id: str,
+                             retain: bool = True):
     job = _jobs.get(job_id)
     if not job:
         return
@@ -750,15 +751,18 @@ async def _run_analysis_job(job_id: str, ticker: str,
             f"[job] {job_id[:8]} 완료: {ticker} {req.period} "
             f"engine={signal} llm={llm_signal} elapsed={elapsed:.1f}s"
         )
+        return job.result
 
     except Exception as e:
         job.status = "error"
         job.error  = str(e)
         elapsed = asyncio.get_event_loop().time() - t0
         print(f"[job] {job_id[:8]} 오류 ({elapsed:.1f}s): {e}")
+        return None
     finally:
-        # 1시간 후 메모리에서 자동 제거
-        await asyncio.sleep(3600)
+        # 화면 폴링은 1시간 보관. 인스타 자동게시처럼 호출자가 결과를 바로 쓰면 즉시 제거.
+        if retain:
+            await asyncio.sleep(3600)
         _jobs.pop(job_id, None)
 
 
@@ -1263,33 +1267,12 @@ JSON만 반환, 코드블록이나 설명 없이. 없는 데이터는 null로.
     return {}
 
 
-@app.get("/card/{doc_id}")
-async def create_card(
-    doc_id: str,
-    authorization: Optional[str] = Header(None),
-    stockai_token: Optional[str] = Cookie(None),
-):
-    """분석 결과 → 인스타그램 카드 4장 ZIP 다운로드 (관리자 전용)"""
-    user = get_current_user(token=stockai_token, authorization=authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
-
-    # 관리자 이메일 체크
-    if ADMIN_EMAIL and user.get("email", "").strip().lower() != ADMIN_EMAIL.strip().lower():
-        raise HTTPException(status_code=403, detail="관리자 전용 기능입니다.")
-
-    doc = get_analysis(doc_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="분석을 찾을 수 없습니다.")
-    if doc.get("user_id") != user.get("sub"):
-        raise HTTPException(status_code=403, detail="접근 권한이 없습니다.")
-
-    # Claude로 분석 텍스트 구조화 추출 (스레드풀 — sync 클라이언트)
+async def _build_card_pngs(doc: dict) -> tuple:
+    """분석 doc → (PNG 목록, 카드용 추출 JSON)."""
     card_data = await asyncio.to_thread(
         _extract_card_data_sync, claude, doc.get("analysis", "")
     )
 
-    # 카드 전용 가로형 차트 생성 (16:10 비율 — 실패 시 기존 차트 사용)
     card_chart_b64 = None
     try:
         from chart import generate_chart_for_card
@@ -1306,12 +1289,40 @@ async def create_card(
         print(f"[card] 가로형 차트 생성 실패 — 기존 차트 사용: {_e}")
 
     from card import generate_cards
+    cards = await asyncio.wait_for(
+        generate_cards(doc, card_data, card_chart_b64=card_chart_b64),
+        timeout=120.0,
+    )
+    print(f"[card] PNG {len(cards)}장 생성 완료: {doc.get('ticker')}", flush=True)
+    return cards, card_data or {}
+
+
+def _require_admin(authorization, stockai_token):
+    user = get_current_user(token=stockai_token, authorization=authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    if ADMIN_EMAIL and user.get("email", "").strip().lower() != ADMIN_EMAIL.strip().lower():
+        raise HTTPException(status_code=403, detail="관리자 전용 기능입니다.")
+    return user
+
+
+@app.get("/card/{doc_id}")
+async def create_card(
+    doc_id: str,
+    authorization: Optional[str] = Header(None),
+    stockai_token: Optional[str] = Cookie(None),
+):
+    """분석 결과 → 인스타그램 카드 ZIP 다운로드 (관리자 전용)"""
+    user = _require_admin(authorization, stockai_token)
+
+    doc = get_analysis(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="분석을 찾을 수 없습니다.")
+    if doc.get("user_id") != user.get("sub"):
+        raise HTTPException(status_code=403, detail="접근 권한이 없습니다.")
+
     try:
-        cards = await asyncio.wait_for(
-            generate_cards(doc, card_data, card_chart_b64=card_chart_b64),
-            timeout=120.0,
-        )
-        print(f"[card] PNG {len(cards)}장 생성 완료: {doc.get('ticker')}", flush=True)
+        cards, _card_data = await _build_card_pngs(doc)
     except asyncio.TimeoutError:
         print(f"[card] PNG 생성 타임아웃: {doc_id}", flush=True)
         raise HTTPException(
@@ -1346,6 +1357,189 @@ async def create_card(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
+
+
+@app.get("/ig-media/{batch}/{name}")
+def ig_media(batch: str, name: str):
+    """인스타 서버가 카드를 가져가는 공개 주소. 토큰은 주소에 없다."""
+    from instagram_publish import get_jpeg
+
+    data = get_jpeg(batch, name)
+    if data is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=600"},
+    )
+
+
+_ig_lock = asyncio.Lock()
+
+
+async def _run_instagram_daily(only_ticker: str = "") -> dict:
+    """지정 종목을 분석해 카드 캐러셀로 게시. 같은 날 같은 종목은 한 번만."""
+    import uuid as _uuid_mod
+    from datetime import datetime as _dt
+    from instagram_publish import (
+        already_posted,
+        build_caption,
+        forget_batch,
+        mark_posted,
+        parse_tickers,
+        publish_carousel,
+        remember_jpegs,
+        seoul_today,
+    )
+
+    token = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
+    ig_user_id = os.getenv("INSTAGRAM_USER_ID", "").strip()
+    if not token or not ig_user_id:
+        print("[instagram] 토큰 또는 계정 ID 없음", flush=True)
+        return {"ok": False, "reason": "missing_credentials", "results": []}
+
+    if only_ticker:
+        tickers = parse_tickers(only_ticker)
+    else:
+        tickers = parse_tickers(os.getenv("INSTAGRAM_TICKERS", ""))
+    day = seoul_today()
+    if not tickers:
+        print("[instagram] INSTAGRAM_TICKERS 비어 있음", flush=True)
+        return {"ok": True, "day": day, "results": []}
+
+    results = []
+    async with _ig_lock:
+        for ticker in tickers:
+            if already_posted(ticker, day):
+                print(f"[instagram] 오늘 이미 게시함: {ticker}", flush=True)
+                results.append({"ticker": ticker, "ok": True, "skipped": True})
+                continue
+            batch = ""
+            try:
+                job_id = str(_uuid_mod.uuid4())
+                _jobs[job_id] = AnalyzeJob()
+                result = await _run_analysis_job(
+                    job_id,
+                    ticker,
+                    AnalyzeRequest(ticker=ticker, period="6mo", force=True),
+                    "",
+                    retain=False,
+                )
+                if not result:
+                    raise RuntimeError("분석 실패")
+                doc = {
+                    "ticker": ticker,
+                    "period": "6mo",
+                    "signal": result.get("signal") or "WATCH",
+                    "indicators": result.get("indicators") or {},
+                    "valuation": result.get("valuation") or {},
+                    "analysis": result.get("analysis") or "",
+                    "chart_b64": result.get("chart_image") or "",
+                    "created_at": _dt.now().isoformat(),
+                    "current_price": result.get("current_price"),
+                    "change_pct": result.get("change_pct"),
+                }
+                cards, card_data = await _build_card_pngs(doc)
+                doc["chart_b64"] = ""
+                conclusion = ""
+                if isinstance(card_data, dict):
+                    conclusion = card_data.get("conclusion") or card_data.get("trend_summary") or ""
+                urls, batch = remember_jpegs(cards)
+                caption = build_caption(ticker, doc["signal"], conclusion)
+                media_id = await publish_carousel(ig_user_id, token, urls, caption)
+                mark_posted(ticker, day, media_id)
+                print(
+                    f"[instagram] 게시 완료 {ticker} 카드 {len(cards)}장 {media_id}",
+                    flush=True,
+                )
+                results.append({
+                    "ticker": ticker,
+                    "ok": True,
+                    "media_id": media_id,
+                    "cards": len(cards),
+                })
+            except Exception as e:
+                print(f"[instagram] {ticker} 실패: {e}", flush=True)
+                results.append({"ticker": ticker, "ok": False, "error": str(e)[:300]})
+            finally:
+                if batch:
+                    forget_batch(batch)
+                release_job_memory()
+    return {"ok": True, "day": day, "results": results}
+
+
+async def _instagram_daily_job():
+    print("[instagram] daily start", flush=True)
+    try:
+        await _run_instagram_daily()
+    except Exception as e:
+        print(f"[instagram] daily failed: {e}", flush=True)
+    finally:
+        release_job_memory()
+
+
+async def _instagram_test_once():
+    """TSLA 카드 전체를 캐러셀 한 게시물로 한 번만 올린다. 매일 반복하지 않는다."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    from database import get_db
+
+    key = "oneshot_tsla_cards"
+    if not os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip():
+        return
+    if not os.getenv("INSTAGRAM_USER_ID", "").strip():
+        return
+    try:
+        coll = get_db()["instagram_posts"]
+        existing = coll.find_one({"_id": key})
+    except Exception as e:
+        print(f"[instagram] 시험 게시 확인 실패: {e}", flush=True)
+        return
+    if existing and existing.get("status") == "done":
+        print("[instagram] TSLA 카드 시험 게시는 이미 끝남", flush=True)
+        return
+    now = _dt.now(ZoneInfo("Asia/Seoul")).isoformat()
+    coll.update_one(
+        {"_id": key},
+        {"$set": {"status": "started", "ticker": "TSLA", "created_at": now}},
+        upsert=True,
+    )
+    print("[instagram] TSLA 카드 전체 시험 게시 시작", flush=True)
+    try:
+        result = await _run_instagram_daily(only_ticker="TSLA")
+    except Exception as e:
+        coll.update_one({"_id": key}, {"$set": {"status": "failed", "error": str(e)[:300]}})
+        print(f"[instagram] TSLA 시험 게시 실패: {e}", flush=True)
+        return
+    rows = result.get("results") or []
+    ok = [r for r in rows if r.get("ok") and not r.get("skipped")]
+    if ok or any(r.get("ok") and r.get("skipped") for r in rows):
+        posted = ok[0] if ok else {}
+        coll.update_one(
+            {"_id": key},
+            {"$set": {
+                "status": "done",
+                "media_id": posted.get("media_id", ""),
+                "cards": posted.get("cards"),
+            }},
+        )
+        return
+    err = ""
+    for row in result.get("results") or []:
+        err = row.get("error") or err
+    coll.update_one({"_id": key}, {"$set": {"status": "failed", "error": err[:300]}})
+    print(f"[instagram] TSLA 시험 게시 실패: {err}", flush=True)
+
+
+@app.post("/instagram/post")
+async def instagram_post_now(
+    ticker: Optional[str] = None,
+    authorization: Optional[str] = Header(None),
+    stockai_token: Optional[str] = Cookie(None),
+):
+    """관리자가 지금 카드를 게시. ticker가 없으면 INSTAGRAM_TICKERS 전체."""
+    _require_admin(authorization, stockai_token)
+    return await _run_instagram_daily(only_ticker=ticker or "")
 
 
 @app.get("/health")
@@ -2290,6 +2484,29 @@ async def start_scheduler():
         replace_existing=True,
     )
 
+    ig_token = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
+    ig_user = os.getenv("INSTAGRAM_USER_ID", "").strip()
+    ig_daily = os.getenv("INSTAGRAM_DAILY", "").strip().lower() in ("1", "true", "yes")
+    if ig_daily and ig_token and ig_user:
+        try:
+            ig_hour = int(os.getenv("INSTAGRAM_POST_HOUR", "7"))
+            ig_minute = int(os.getenv("INSTAGRAM_POST_MINUTE", "40"))
+        except ValueError:
+            ig_hour, ig_minute = 7, 40
+        scheduler.add_job(
+            _instagram_daily_job,
+            CronTrigger(
+                hour=ig_hour,
+                minute=ig_minute,
+                day_of_week="mon-fri",
+                timezone="Asia/Seoul",
+            ),
+            id="instagram_daily",
+            replace_existing=True,
+        )
+    else:
+        print("[instagram] 매일 자동 게시는 꺼져 있음", flush=True)
+
     # 구버전/테스트 job 잔재 제거
     for old in ("premarket_brief", "closing_brief", "korea_close_brief",
                 "premarket_brief_test"):
@@ -2301,6 +2518,8 @@ async def start_scheduler():
     scheduler.start()
     for j in scheduler.get_jobs():
         print(f"[scheduler] {j.id} → next: {j.next_run_time}")
+
+    asyncio.create_task(_instagram_test_once())
 
     async def _suspect_earnings_reconcile_job():
         from earnings import reconcile_all_suspect_earnings

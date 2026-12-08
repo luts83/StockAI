@@ -30,8 +30,9 @@ certifi>=2024.0.0
 # Auth
 python-jose[cryptography]==3.5.0
 
-# 카드 생성 (HTML → PNG)
+# 카드 생성 (HTML → PNG, 인스타 게시용 JPEG)
 playwright>=1.40.0
+Pillow>=10.4.0
 
 # 스케줄러
 apscheduler==3.10.4
